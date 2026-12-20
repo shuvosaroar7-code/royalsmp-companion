@@ -7,33 +7,46 @@ import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.minecraft.resources.Identifier;
 import net.royalsmp.companion.RoyalCompanionMod;
+import net.royalsmp.companion.client.director.DirectorScreen;
 import net.royalsmp.companion.client.updater.SilentUpdaterConfig;
 import net.royalsmp.companion.client.video.AdaptiveOverlayPlayer;
+import net.royalsmp.companion.client.video.CutsceneScene;
+import net.royalsmp.companion.client.video.QuestCardOverlay;
 import net.royalsmp.companion.network.CompanionPayload;
 
 /**
- * Client-side initializer for RoyalSMP Companion (26.1.2).
+ * Client-side initializer for RoyalSMP Companion (26.1.2, v1.2.0).
  *
- * Guarantees:
- * - Zero idle tick/CPU cost when no overlay is active.
- * - No conflict with Sodium, Iris, or other client mods (no invasive chunk/entity Mixins).
- * - Automatic cleanup on server disconnect (prevents stuck audio/overlays on other servers).
+ * Security Guarantees:
+ * - Director Editor is strictly server-gated (OP / royalsmp.companion.admin).
+ * - Never opens in singleplayer, on other servers, or for non-OP players.
+ * - Zero idle CPU/GPU cost when no cutscene or quest card is active.
  */
 public final class RoyalCompanionClient implements ClientModInitializer {
     private static final Identifier HUD_ELEMENT_ID =
             Identifier.fromNamespaceAndPath(RoyalCompanionMod.MOD_ID, "overlay_player");
+    private static final Identifier QUEST_HUD_ID =
+            Identifier.fromNamespaceAndPath(RoyalCompanionMod.MOD_ID, "quest_card");
 
     private AdaptiveOverlayPlayer overlayPlayer;
+    private QuestCardOverlay questCard;
+    private volatile boolean serverVerifiedAdmin = false;
 
     @Override
     public void onInitializeClient() {
         this.overlayPlayer = new AdaptiveOverlayPlayer(this::sendActionSafe);
+        this.questCard = new QuestCardOverlay();
 
-        // 1. Register HUD element using 26.1+ HudElementRegistry (replaces removed HudRenderCallback)
+        // 1. Register HUD elements using 26.1+ HudElementRegistry
         HudElementRegistry.attachElementAfter(
                 VanillaHudElements.MISC_OVERLAYS,
                 HUD_ELEMENT_ID,
                 (graphics, deltaTracker) -> overlayPlayer.extract(graphics)
+        );
+        HudElementRegistry.attachElementAfter(
+                HUD_ELEMENT_ID,
+                QUEST_HUD_ID,
+                (graphics, deltaTracker) -> questCard.extract(graphics)
         );
 
         // 2. Receive server-triggered signals safely on the client thread
@@ -42,11 +55,12 @@ public final class RoyalCompanionClient implements ClientModInitializer {
             if (message == null || message.isEmpty() || message.length() > CompanionPayload.MAX_BYTES) {
                 return;
             }
-            context.client().execute(() -> handleServerMessage(message));
+            context.client().execute(() -> handleServerMessage(message, context));
         });
 
-        // 3. Handshake when joining a server (only servers listening on royalsmp:companion respond)
+        // 3. Handshake when joining a server (reset admin state strictly to false first)
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
+            serverVerifiedAdmin = false;
             String hello = "hello|" + RoyalCompanionMod.PROTOCOL_VERSION + "|"
                     + RoyalCompanionMod.MOD_VERSION + "|"
                     + SilentUpdaterConfig.getPlatformTag() + "|"
@@ -54,16 +68,20 @@ public final class RoyalCompanionClient implements ClientModInitializer {
             sendActionSafe(hello);
         });
 
-        // 4. Deterministic cleanup when leaving a server
+        // 4. Deterministic cleanup on disconnect (locks out Director in singleplayer/other servers)
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+            serverVerifiedAdmin = false;
             overlayPlayer.stop(false);
+            questCard.hide();
         });
 
-        RoyalCompanionMod.LOGGER.info("[RoyalCompanion] Client initialized (platform={}, arch={})",
-                SilentUpdaterConfig.getPlatformTag(), SilentUpdaterConfig.getSafeArch());
+        RoyalCompanionMod.LOGGER.info("[RoyalCompanion] Client v{} initialized (platform={}, arch={})",
+                RoyalCompanionMod.MOD_VERSION,
+                SilentUpdaterConfig.getPlatformTag(),
+                SilentUpdaterConfig.getSafeArch());
     }
 
-    private void handleServerMessage(String message) {
+    private void handleServerMessage(String message, ClientPlayNetworking.Context context) {
         String[] parts = message.split("\\|");
         if (parts.length == 0) {
             return;
@@ -72,28 +90,85 @@ public final class RoyalCompanionClient implements ClientModInitializer {
 
         switch (action) {
             case "welcome" -> {
-                RoyalCompanionMod.LOGGER.info("[RoyalCompanion] Verified handshake with Royal SMP server.");
+                serverVerifiedAdmin = parts.length >= 3 && "1".equals(parts[2]);
+                RoyalCompanionMod.LOGGER.info("[RoyalCompanion] Handshake verified (admin={}).", serverVerifiedAdmin);
             }
-            case "ping" -> {
-                sendActionSafe("pong");
+            case "dir_ack" -> {
+                if (serverVerifiedAdmin) {
+                    int kfCount = 0;
+                    if (parts.length >= 2) {
+                        try {
+                            kfCount = Integer.parseInt(parts[1]);
+                        } catch (NumberFormatException ignored) {
+                            kfCount = 0;
+                        }
+                    }
+                    context.client().setScreen(new DirectorScreen(this::sendActionSafe, kfCount));
+                }
             }
+            case "ping" -> sendActionSafe("pong");
             case "play" -> {
                 String id = parts.length >= 2 ? parts[1] : "tutorial_intro";
-                long durationMs = 8_000L;
+                long durationMs = 0L;
                 if (parts.length >= 3) {
                     try {
                         durationMs = Long.parseLong(parts[2]);
                     } catch (NumberFormatException ignored) {
-                        durationMs = 8_000L;
+                        durationMs = 0L;
                     }
                 }
                 overlayPlayer.play(id, durationMs);
             }
-            case "stop" -> {
-                overlayPlayer.stop(false);
+            case "play_custom" -> {
+                if (parts.length >= 11) {
+                    try {
+                        CutsceneScene scene = new CutsceneScene(
+                                parts[1],
+                                parts[2],
+                                parts[3],
+                                parts[4],
+                                Long.parseLong(parts[5]),
+                                Long.parseLong(parts[6]),
+                                Long.parseLong(parts[7]),
+                                Float.parseFloat(parts[8]),
+                                "1".equals(parts[9]),
+                                Integer.parseInt(parts[10], 16)
+                        );
+                        overlayPlayer.playScene(scene);
+                    } catch (NumberFormatException ignored) {
+                        overlayPlayer.play(parts[1], 8_000L);
+                    }
+                }
             }
+            case "fade" -> {
+                // Format: fade|peakAlpha|durationMs|rgbHex
+                if (parts.length >= 4) {
+                    try {
+                        float peak = Float.parseFloat(parts[1]);
+                        long dur = Long.parseLong(parts[2]);
+                        int rgb = Integer.parseInt(parts[3], 16);
+                        overlayPlayer.triggerFade(peak, dur, rgb);
+                    } catch (NumberFormatException ignored) {
+                        overlayPlayer.triggerFade(1.0f, 1_400L, 0xFFFFFF);
+                    }
+                }
+            }
+            case "quest" -> {
+                // Format: quest|chapter|title|obj1;obj2;obj3|durationMs|accentHex
+                if (parts.length >= 6) {
+                    try {
+                        long dur = Long.parseLong(parts[4]);
+                        int rgb = Integer.parseInt(parts[5], 16);
+                        questCard.show(parts[1], parts[2], parts[3], dur, rgb);
+                    } catch (NumberFormatException ignored) {
+                        questCard.show(parts[1], parts[2], parts[3], 10_000L, 0xF59E0B);
+                    }
+                }
+            }
+            case "quest_hide" -> questCard.hide();
+            case "stop" -> overlayPlayer.stop(false);
             default -> {
-                // Unknown server command: safely ignore (zero crash risk)
+                // Unknown server command: safely ignore
             }
         }
     }
@@ -107,7 +182,7 @@ public final class RoyalCompanionClient implements ClientModInitializer {
                 ClientPlayNetworking.send(new CompanionPayload(message));
             }
         } catch (Exception ex) {
-            RoyalCompanionMod.LOGGER.debug("[RoyalCompanion] Skipped send (channel unavailable): {}", ex.getMessage());
+            RoyalCompanionMod.LOGGER.debug("[RoyalCompanion] Skipped send: {}", ex.getMessage());
         }
     }
 }
