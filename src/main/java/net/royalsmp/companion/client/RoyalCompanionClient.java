@@ -1,6 +1,7 @@
 package net.royalsmp.companion.client;
 
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
@@ -8,6 +9,7 @@ import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.minecraft.resources.Identifier;
 import net.royalsmp.companion.RoyalCompanionMod;
 import net.royalsmp.companion.client.director.DirectorScreen;
+import net.royalsmp.companion.client.director.GuideChoiceScreen;
 import net.royalsmp.companion.client.updater.SilentUpdaterConfig;
 import net.royalsmp.companion.client.video.AdaptiveOverlayPlayer;
 import net.royalsmp.companion.client.video.CutsceneScene;
@@ -15,11 +17,11 @@ import net.royalsmp.companion.client.video.QuestCardOverlay;
 import net.royalsmp.companion.network.CompanionPayload;
 
 /**
- * Client-side initializer for RoyalSMP Companion (26.1.2, v1.2.0).
+ * Client-side initializer for RoyalSMP Companion (26.1.2, v2.0.0).
  *
  * Security Guarantees:
  * - Director Editor is strictly server-gated (OP / royalsmp.companion.admin).
- * - Never opens in singleplayer, on other servers, or for non-OP players.
+ * - Zero native binaries, zero Mixins — 100% MojoLauncher ARM64 & Sodium/Iris safe.
  * - Zero idle CPU/GPU cost when no cutscene or quest card is active.
  */
 public final class RoyalCompanionClient implements ClientModInitializer {
@@ -49,7 +51,10 @@ public final class RoyalCompanionClient implements ClientModInitializer {
                 (graphics, deltaTracker) -> questCard.extract(graphics)
         );
 
-        // 2. Receive server-triggered signals safely on the client thread
+        // 2. Tick hold-to-skip cleanly using mc.options.keyJump (no GLFW needed)
+        ClientTickEvents.END_CLIENT_TICK.register(client -> overlayPlayer.tickSkip(client));
+
+        // 3. Receive server-triggered signals safely on the client thread
         ClientPlayNetworking.registerGlobalReceiver(CompanionPayload.TYPE, (payload, context) -> {
             String message = payload.raw();
             if (message == null || message.isEmpty() || message.length() > CompanionPayload.MAX_BYTES) {
@@ -58,7 +63,7 @@ public final class RoyalCompanionClient implements ClientModInitializer {
             context.client().execute(() -> handleServerMessage(message, context));
         });
 
-        // 3. Handshake when joining a server (reset admin state strictly to false first)
+        // 4. Handshake when joining a server (reset admin state strictly to false first)
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             serverVerifiedAdmin = false;
             String hello = "hello|" + RoyalCompanionMod.PROTOCOL_VERSION + "|"
@@ -68,7 +73,7 @@ public final class RoyalCompanionClient implements ClientModInitializer {
             sendActionSafe(hello);
         });
 
-        // 4. Deterministic cleanup on disconnect (locks out Director in singleplayer/other servers)
+        // 5. Deterministic cleanup on disconnect
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
             serverVerifiedAdmin = false;
             overlayPlayer.stop(false);
@@ -106,6 +111,8 @@ public final class RoyalCompanionClient implements ClientModInitializer {
                     context.client().setScreen(new DirectorScreen(this::sendActionSafe, kfCount));
                 }
             }
+            case "guide_choice" -> context.client().setScreen(new GuideChoiceScreen(this::sendActionSafe));
+            case "skip_enable" -> overlayPlayer.setSkippable(parts.length >= 2 && "1".equals(parts[1]));
             case "ping" -> sendActionSafe("pong");
             case "play" -> {
                 String id = parts.length >= 2 ? parts[1] : "tutorial_intro";
@@ -141,7 +148,6 @@ public final class RoyalCompanionClient implements ClientModInitializer {
                 }
             }
             case "fade" -> {
-                // Format: fade|peakAlpha|durationMs|rgbHex
                 if (parts.length >= 4) {
                     try {
                         float peak = Float.parseFloat(parts[1]);
@@ -154,7 +160,6 @@ public final class RoyalCompanionClient implements ClientModInitializer {
                 }
             }
             case "quest" -> {
-                // Format: quest|chapter|title|obj1;obj2;obj3|durationMs|accentHex
                 if (parts.length >= 6) {
                     try {
                         long dur = Long.parseLong(parts[4]);

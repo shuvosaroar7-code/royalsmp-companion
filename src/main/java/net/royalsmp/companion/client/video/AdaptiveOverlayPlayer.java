@@ -10,27 +10,33 @@ import net.royalsmp.companion.client.updater.SilentUpdaterConfig;
 import java.util.function.Consumer;
 
 /**
- * Lightweight, zero-native-dependency cinematic cutscene & overlay renderer.
+ * Lightweight, zero-native-dependency cinematic cutscene & overlay renderer (v2.0.0).
  *
- * Supports Story Cutscenes-style effects:
- * - 2.39:1 cinematic black letterbox bars with smooth fade in/out
- * - White lightning/impact screen flash
- * - Standalone full-screen transition fade (for seamless server teleports)
- * - Procedural screen shake (decays smoothly)
- * - Title, subtitle, and typewriter caption text
+ * Features matching Vanilla Progression: Deep Freeze:
+ * - Clean 2.39:1 letterbox bars (zero intrusive text during cinematic camera shots)
+ * - White Void luminous dialogue mode ("HELLO.", "WOULD YOU LIKE TO TRY AGAIN?")
+ * - Bottom-right "HOLD [SPACE] TO SKIP" progress pill (works with PC Space & MojoLauncher Jump button)
+ * - White flash, golden sky-dive glow, and independent seamless teleport fade
  * - Zero idle CPU/GPU cost when nothing is playing
  */
 public final class AdaptiveOverlayPlayer {
+    private static final long SKIP_HOLD_MS = 950L;
+
     private volatile boolean active = false;
     private volatile CutsceneScene currentScene = null;
     private volatile long startTimeMs = 0L;
 
-    // Independent screen fade for seamless act cuts & teleports
+    // Independent screen fade / void mist tint
     private volatile boolean fadeActive = false;
     private volatile long fadeStartMs = 0L;
     private volatile long fadeDurationMs = 0L;
     private volatile int fadeColorRgb = 0xFFFFFF;
     private volatile float fadePeakAlpha = 1.0f;
+
+    // Hold-to-skip tracking (via mc.options.keyJump — zero GLFW dependency)
+    private volatile boolean skippableOverride = false;
+    private long skipHoldStartMs = -1L;
+    private boolean skipSentForScene = false;
 
     private final Consumer<String> onFinishedCallback;
 
@@ -49,12 +55,22 @@ public final class AdaptiveOverlayPlayer {
     public void playScene(CutsceneScene scene) {
         this.currentScene = scene;
         this.startTimeMs = Util.getMillis();
+        this.skipHoldStartMs = -1L;
+        this.skipSentForScene = false;
         this.active = true;
+    }
+
+    public void setSkippable(boolean skippable) {
+        this.skippableOverride = skippable;
+        if (!skippable) {
+            this.skipHoldStartMs = -1L;
+            this.skipSentForScene = false;
+        }
     }
 
     public void triggerFade(float peakAlpha, long durationMs, int colorRgb) {
         this.fadePeakAlpha = Math.max(0.05f, Math.min(peakAlpha, 1.0f));
-        this.fadeDurationMs = Math.max(250L, Math.min(durationMs, 6_000L));
+        this.fadeDurationMs = Math.max(250L, Math.min(durationMs, 15_000L));
         this.fadeColorRgb = colorRgb & 0xFFFFFF;
         this.fadeStartMs = Util.getMillis();
         this.fadeActive = true;
@@ -62,6 +78,8 @@ public final class AdaptiveOverlayPlayer {
 
     public void stop(boolean notifyServer) {
         this.fadeActive = false;
+        this.skippableOverride = false;
+        this.skipHoldStartMs = -1L;
         if (!active) {
             return;
         }
@@ -70,6 +88,30 @@ public final class AdaptiveOverlayPlayer {
         this.currentScene = null;
         if (notifyServer && prev != null) {
             onFinishedCallback.accept("video_done|" + prev.id);
+        }
+    }
+
+    /**
+     * Called once per client tick to handle HOLD [SPACE] / Jump-button TO SKIP cleanly
+     * on both PC and MojoLauncher Android ARM64 (zero GLFW imports).
+     */
+    public void tickSkip(Minecraft mc) {
+        boolean canSkip = skippableOverride || (active && currentScene != null && currentScene.skippable);
+        if (!canSkip || mc.player == null || mc.screen != null) {
+            skipHoldStartMs = -1L;
+            return;
+        }
+        if (mc.options.keyJump.isDown()) {
+            long now = Util.getMillis();
+            if (skipHoldStartMs < 0L) {
+                skipHoldStartMs = now;
+            } else if (!skipSentForScene && (now - skipHoldStartMs) >= SKIP_HOLD_MS) {
+                skipSentForScene = true;
+                onFinishedCallback.accept("skip_story");
+                stop(false);
+            }
+        } else {
+            skipHoldStartMs = -1L;
         }
     }
 
@@ -83,6 +125,29 @@ public final class AdaptiveOverlayPlayer {
         int screenW = graphics.guiWidth();
         int screenH = graphics.guiHeight();
 
+        // 1. Render transition fade / void mist underneath dialogue text
+        if (fadeActive) {
+            long fElapsed = now - fadeStartMs;
+            if (fElapsed >= fadeDurationMs) {
+                fadeActive = false;
+            } else {
+                float p = (float) fElapsed / (float) fadeDurationMs;
+                float env;
+                if (p < 0.20f) {
+                    env = p / 0.20f;
+                } else if (p < 0.65f) {
+                    env = 1.0f;
+                } else {
+                    env = 1.0f - ((p - 0.65f) / 0.35f);
+                }
+                int a = Math.round(env * fadePeakAlpha * 255.0f);
+                if (a > 2) {
+                    graphics.fill(0, 0, screenW, screenH, (a << 24) | fadeColorRgb);
+                }
+            }
+        }
+
+        // 2. Render active cutscene scene
         if (active) {
             CutsceneScene scene = this.currentScene;
             if (scene != null) {
@@ -95,27 +160,10 @@ public final class AdaptiveOverlayPlayer {
             }
         }
 
-        // Independent teleport/transition fade rendered on top
-        if (fadeActive) {
-            long fElapsed = now - fadeStartMs;
-            if (fElapsed >= fadeDurationMs) {
-                fadeActive = false;
-            } else {
-                float p = (float) fElapsed / (float) fadeDurationMs;
-                // Quick ramp up (first 25%), brief hold (25-45%), smooth dissolve (45-100%)
-                float env;
-                if (p < 0.25f) {
-                    env = p / 0.25f;
-                } else if (p < 0.45f) {
-                    env = 1.0f;
-                } else {
-                    env = 1.0f - ((p - 0.45f) / 0.55f);
-                }
-                int a = Math.round(env * fadePeakAlpha * 255.0f);
-                if (a > 2) {
-                    graphics.fill(0, 0, screenW, screenH, (a << 24) | fadeColorRgb);
-                }
-            }
+        // 3. Bottom-right clean "HOLD [SPACE] TO SKIP" pill when skippable
+        boolean canSkip = skippableOverride || (active && currentScene != null && currentScene.skippable);
+        if (canSkip && mc.screen == null) {
+            renderSkipPill(graphics, mc.font, now, screenW, screenH);
         }
     }
 
@@ -128,8 +176,8 @@ public final class AdaptiveOverlayPlayer {
             int screenW,
             int screenH
     ) {
-        float fadeIn = Math.min(1.0f, elapsed / 500.0f);
-        float fadeOut = Math.min(1.0f, (scene.durationMs - elapsed) / 600.0f);
+        float fadeIn = Math.min(1.0f, elapsed / 420.0f);
+        float fadeOut = Math.min(1.0f, (scene.durationMs - elapsed) / 520.0f);
         float alphaFactor = Math.min(fadeIn, fadeOut);
         int fgAlpha = Math.round(alphaFactor * 255.0f);
         if (fgAlpha <= 4) {
@@ -137,79 +185,86 @@ public final class AdaptiveOverlayPlayer {
         }
 
         boolean isMobile = SilentUpdaterConfig.isMobileEnvironment();
+        boolean isVoidDialogue = scene.id.startsWith("df_act4_void");
 
-        // Procedural UI shake offset around impact timestamp
+        // Procedural UI shake
         int shakeX = 0;
         int shakeY = 0;
         if (scene.shakeAtMs >= 0 && scene.shakeStrength > 0.0f && elapsed >= scene.shakeAtMs) {
             long shakeElapsed = elapsed - scene.shakeAtMs;
-            if (shakeElapsed < 1_800L) {
-                float decay = 1.0f - (shakeElapsed / 1_800.0f);
+            if (shakeElapsed < 1_400L) {
+                float decay = 1.0f - (shakeElapsed / 1_400.0f);
                 float amp = scene.shakeStrength * decay * decay;
-                shakeX = Math.round((float) Math.sin(now * 0.065) * amp);
-                shakeY = Math.round((float) Math.cos(now * 0.085) * amp);
+                shakeX = Math.round((float) Math.sin(now * 0.07) * amp);
+                shakeY = Math.round((float) Math.cos(now * 0.09) * amp);
             }
         }
 
-        // 1. 2.39:1 Cinematic Letterbox Black Bars
-        int barH = scene.letterbox ? Math.round(Math.min(screenH * 0.14f, isMobile ? 34.0f : 48.0f) * alphaFactor) : 0;
+        // 2.39:1 Letterbox bars (clean black, no noisy rainbow lines during chase)
+        int barH = scene.letterbox ? Math.round(Math.min(screenH * 0.12f, isMobile ? 28.0f : 40.0f) * alphaFactor) : 0;
         if (barH > 0) {
-            int barColor = (Math.round(alphaFactor * 245.0f) << 24);
+            int barColor = (Math.round(alphaFactor * 240.0f) << 24);
             graphics.fill(0, 0, screenW, barH, barColor);
             graphics.fill(0, screenH - barH, screenW, screenH, barColor);
-
-            int lineColor = (Math.round(alphaFactor * 160.0f) << 24) | scene.accentRgb;
-            graphics.fill(0, barH - 1, screenW, barH, lineColor);
-            graphics.fill(0, screenH - barH, screenW, screenH - barH + 1, lineColor);
         }
 
-        // 2. White Lightning / Impact Flash Overlay
+        // White flash on orb touch / landing / portal transition
         if (scene.flashAtMs >= 0 && elapsed >= scene.flashAtMs) {
             long flashElapsed = elapsed - scene.flashAtMs;
-            if (flashElapsed < 550L) {
-                float flashAlpha = (1.0f - (flashElapsed / 550.0f));
-                int a = Math.round(flashAlpha * flashAlpha * 220.0f);
+            if (flashElapsed < 650L) {
+                float flashAlpha = 1.0f - (flashElapsed / 650.0f);
+                int a = Math.round(flashAlpha * flashAlpha * 245.0f);
                 if (a > 2) {
                     graphics.fill(0, 0, screenW, screenH, (a << 24) | 0xFFFFFF);
                 }
             }
         }
 
-        // 3. Center Title & Subtitle
-        int titleColor = (fgAlpha << 24) | 0xF8FAFC;
-        int accentTextColor = (fgAlpha << 24) | scene.accentRgb;
-        int subColor = (fgAlpha << 24) | 0xCBD5E1;
+        if (isVoidDialogue) {
+            // Crisp dark-on-white typography off to the right of the hovering Allay companion
+            int tx = Math.round(screenW * 0.68f) + shakeX;
+            int ty = Math.round(screenH * 0.44f) + shakeY;
+            int darkColor = (fgAlpha << 24) | 0x0F172A;
+            graphics.centeredText(font, Component.literal(scene.title), tx, ty, darkColor);
+            return;
+        }
 
+        // Standard title/subtitle/caption (only drawn when non-empty)
         int centerX = (screenW / 2) + shakeX;
         int titleY = Math.max(barH + 18, (int) (screenH * 0.34f)) + shakeY;
 
         if (!scene.title.isEmpty()) {
-            graphics.centeredText(font, Component.literal(scene.title), centerX, titleY, accentTextColor);
+            graphics.centeredText(font, Component.literal(scene.title), centerX, titleY, (fgAlpha << 24) | scene.accentRgb);
         }
         if (!scene.subtitle.isEmpty()) {
-            graphics.centeredText(font, Component.literal(scene.subtitle), centerX, titleY + 14, titleColor);
+            graphics.centeredText(font, Component.literal(scene.subtitle), centerX, titleY + 14, (fgAlpha << 24) | 0xF8FAFC);
         }
-
-        // 4. Bottom Typewriter Caption
         if (!scene.caption.isEmpty()) {
             long capStart = 450L;
-            int visibleChars = 0;
-            if (elapsed > capStart) {
-                visibleChars = (int) Math.min(scene.caption.length(), (elapsed - capStart) / 38L);
-            }
+            int visibleChars = elapsed > capStart ? (int) Math.min(scene.caption.length(), (elapsed - capStart) / 38L) : 0;
             if (visibleChars > 0) {
-                String shown = scene.caption.substring(0, visibleChars);
                 int capY = Math.max(titleY + 34, screenH - Math.max(barH, 16) - 18);
-                graphics.centeredText(font, Component.literal(shown), centerX, capY, subColor);
+                graphics.centeredText(font, Component.literal(scene.caption.substring(0, visibleChars)), centerX, capY, (fgAlpha << 24) | 0xCBD5E1);
             }
         }
+    }
 
-        // 5. Minimal timeline progress bar at very bottom edge
-        float progress = Math.min(1.0f, Math.max(0.0f, (float) elapsed / (float) scene.durationMs));
-        int fillW = Math.round(screenW * progress);
-        int trackColor = (Math.round(alphaFactor * 120.0f) << 24) | 0x1E293B;
-        int fillColor = (fgAlpha << 24) | scene.accentRgb;
-        graphics.fill(0, screenH - 2, screenW, screenH, trackColor);
-        graphics.fill(0, screenH - 2, fillW, screenH, fillColor);
+    private void renderSkipPill(GuiGraphicsExtractor graphics, Font font, long now, int screenW, int screenH) {
+        String label = "HOLD [SPACE] TO SKIP";
+        int textW = font.width(label);
+        int padX = 8;
+        int pillW = textW + padX * 2;
+        int pillH = 16;
+        int x = screenW - pillW - 10;
+        int y = screenH - pillH - 10;
+
+        graphics.fill(x, y, x + pillW, y + pillH, 0xB00F172A);
+        graphics.text(font, Component.literal(label), x + padX, y + 4, 0xFFE2E8F0);
+
+        if (skipHoldStartMs >= 0L) {
+            float prog = Math.min(1.0f, (float) (now - skipHoldStartMs) / (float) SKIP_HOLD_MS);
+            int fillW = Math.round(pillW * prog);
+            graphics.fill(x, y + pillH - 2, x + fillW, y + pillH, 0xFF38BDF8);
+        }
     }
 }

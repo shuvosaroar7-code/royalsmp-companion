@@ -8,13 +8,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Shared entrypoint for RoyalSMP Companion (Minecraft 26.1.2, v1.2.0).
+ * Shared entrypoint for RoyalSMP Companion (Minecraft 26.1.2, v2.0.0).
  * Registers the zero-trust custom payload channel for both directions.
  */
 public final class RoyalCompanionMod implements ModInitializer {
     public static final String MOD_ID = "royalsmp_companion";
     public static final String PROTOCOL_VERSION = "1";
-    public static final String MOD_VERSION = "1.2.0";
+    public static final String MOD_VERSION = "2.0.0";
 
     /**
      * Must match the exact channel name in CompanionBridge.kite.kts.
