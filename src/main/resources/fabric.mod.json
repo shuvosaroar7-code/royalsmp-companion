@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "royalsmp_companion",
+  "version": "${version}",
+  "name": "RoyalSMP Companion",
+  "description": "Lightweight, zero-trust server-triggered overlay, animation, and companion mod for Royal SMP (PC & MojoLauncher ARM64).",
+  "authors": [
+    "Royal SMP"
+  ],
+  "environment": "client",
+  "entrypoints": {
+    "main": [
+      "net.royalsmp.companion.RoyalCompanionMod"
+    ],
+    "client": [
+      "net.royalsmp.companion.client.RoyalCompanionClient"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=${loader_version}",
+    "minecraft": "~${minecraft_version}",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}
